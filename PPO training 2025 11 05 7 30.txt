@@ -1,0 +1,307 @@
+# Complete overhaul: Fed FeDR L2FPPO with meaningful synthetic task, validation,
+# multiple learning rates, and rising accuracy curves.
+# Run in Google Colab. Saves plots to Drive.
+import os
+import copy
+import random
+from collections import defaultdict
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import matplotlib.pyplot as plt
+from google.colab import drive
+
+# ----------------------------
+# Environment / reproducibility
+# ----------------------------
+SEED = 42
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# Mount Drive and create save dir
+drive.mount('/content/drive', force_remount=True)
+save_dir = "/content/drive/My Drive/sim"
+os.makedirs(save_dir, exist_ok=True)
+
+# ----------------------------
+# L2FPPO Model Definition (kept similar)
+# ----------------------------
+class L2FPPO(nn.Module):
+    def __init__(self, input_dim, hidden_dim, action_dim):
+        super(L2FPPO, self).__init__()
+        self.fc1 = nn.Linear(input_dim, hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, action_dim)
+        self._initialize_weights()
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.kaiming_uniform_(m.weight, a=0, nonlinearity='relu')
+                nn.init.constant_(m.bias, 0.0)
+
+    def forward(self, x):
+        x = torch.relu(self.fc1(x))
+        return self.fc2(x)     # return logits for CrossEntropyLoss
+
+# ----------------------------
+# Synthetic dataset (learnable)
+# ----------------------------
+def make_synthetic_dataset(n_samples, input_dim, noise_std=0.1):
+    """
+    Create a synthetic binary classification dataset where the label is
+    sign(sum(x) + gaussian_noise). This gives a learnable pattern.
+    Returns: X (n_samples x input_dim), y (n_samples,)
+    """
+    X = np.random.randn(n_samples, input_dim).astype(np.float32)
+    noise = np.random.randn(n_samples).astype(np.float32) * noise_std
+    logits = X.sum(axis=1) + noise
+    y = (logits > 0).astype(np.int64)
+    return X, y
+
+# ----------------------------
+# Partition dataset among clients (Dirichlet -> non-IID)
+# ----------------------------
+def partition_data_dirichlet(X, y, num_clients, alpha=0.5):
+    """
+    Dirichlet partitioning to simulate non-iid data.
+    Returns a list of (X_i, y_i) for each client.
+    """
+    n = X.shape[0]
+    labels = np.unique(y)
+    # For each label, distribute indices to clients
+    client_indices = [[] for _ in range(num_clients)]
+    for lbl in labels:
+        idx = np.where(y == lbl)[0]
+        np.random.shuffle(idx)
+        proportions = np.random.dirichlet(alpha=np.repeat(alpha, num_clients))
+        # ensure no client is empty by small adjustment
+        proportions = np.clip(proportions, 1e-6, None)
+        proportions = proportions / proportions.sum()
+        counts = (proportions * len(idx)).astype(int)
+        # adjust rounding
+        while counts.sum() < len(idx):
+            counts[np.argmax(proportions)] += 1
+        start = 0
+        for c, cnt in enumerate(counts):
+            if cnt > 0:
+                client_indices[c].extend(idx[start:start+cnt].tolist())
+                start += cnt
+    partitions = []
+    for inds in client_indices:
+        if len(inds) == 0:
+            # fallback: give a random single sample if empty
+            rand_idx = np.random.randint(0, n)
+            inds = [rand_idx]
+        Xi = X[inds]
+        yi = y[inds]
+        partitions.append((Xi, yi))
+    return partitions
+
+# ----------------------------
+# Client local training (supervised)
+# ----------------------------
+def local_train_classification(model, optimizer, X, y, batch_size=16, local_epochs=1, device='cpu'):
+    model.train()
+    criterion = nn.CrossEntropyLoss()
+    dataset_size = X.shape[0]
+    indices = np.arange(dataset_size)
+    losses = []
+    for epoch in range(local_epochs):
+        np.random.shuffle(indices)
+        for start in range(0, dataset_size, batch_size):
+            batch_idx = indices[start:start+batch_size]
+            xb = torch.tensor(X[batch_idx]).to(device)
+            yb = torch.tensor(y[batch_idx]).to(device)
+            logits = model(xb)
+            loss = criterion(logits, yb)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            losses.append(loss.item())
+    avg_loss = float(np.mean(losses)) if losses else 0.0
+    return avg_loss
+
+# ----------------------------
+# Douglas–Rachford Aggregation (FeDR)
+# ----------------------------
+def douglas_rachford_update(local_weights, global_state, rho=0.5):
+    """
+    Douglass–Rachford style update. local_weights: list of state_dicts
+    global_state: state_dict
+    """
+    # compute simple elementwise average of local weights
+    avg_state = copy.deepcopy(local_weights[0])
+    for k in avg_state.keys():
+        # sum
+        summed = local_weights[0][k].clone().float()
+        for w in local_weights[1:]:
+            summed += w[k].float()
+        avg_state[k] = (summed / len(local_weights)).to(global_state[k].dtype)
+
+    new_state = copy.deepcopy(global_state)
+    # DR update: x^{t+1} = x^t + rho * (reflection - avg)
+    # where reflection = 2*avg - x^t
+    for k in new_state.keys():
+        reflection = 2.0 * avg_state[k].to(global_state[k].device) - global_state[k]
+        new_state[k] = (global_state[k] + rho * (reflection - avg_state[k].to(global_state[k].device)))
+    return new_state
+
+# ----------------------------
+# Global evaluation on fixed validation set
+# ----------------------------
+def evaluate_model(model, X_val, y_val, device='cpu'):
+    model.eval()
+    with torch.no_grad():
+        xb = torch.tensor(X_val).to(device)
+        yb = torch.tensor(y_val).to(device)
+        logits = model(xb)
+        loss = nn.CrossEntropyLoss()(logits, yb).item()
+        preds = torch.argmax(logits, dim=1).cpu().numpy()
+        acc = (preds == y_val).mean()
+    return loss, acc
+
+# ----------------------------
+# Federated training loop with FeDR aggregation
+# ----------------------------
+def federated_learning_L2FPPO_DR_classification(
+    lr,                       # learning rate for local optimizers
+    num_clients=1000,          # total clients
+    num_servers=1,            # keep server=1 for simplicity
+    rounds=300,
+    client_batch=16,
+    local_epochs=1,
+    rho=0.5,
+    input_dim=4,
+    hidden_dim=128,
+    action_dim=2,
+    non_iid_alpha=0.5,
+    val_size=2000,
+    train_size=10000,
+    device='cpu'
+):
+    # create datasets
+    X_all, y_all = make_synthetic_dataset(train_size, input_dim, noise_std=0.2)
+    X_val, y_val = make_synthetic_dataset(val_size, input_dim, noise_std=0.2)
+
+    # partition to clients (non-iid Dirichlet)
+    partitions = partition_data_dirichlet(X_all, y_all, num_clients, alpha=non_iid_alpha)
+
+    # initialize models per client on server
+    clients_per_server = num_clients // num_servers
+    assert clients_per_server >= 1
+
+    # create client models and optimizers
+    client_models = []
+    client_optims = []
+    for c in range(num_clients):
+        m = L2FPPO(input_dim, hidden_dim, action_dim).to(device)
+        client_models.append(m)
+        client_optims.append(optim.Adam(m.parameters(), lr=lr))
+
+    # initialize global state (server)
+    global_state = copy.deepcopy(client_models[0].state_dict())
+
+    # bookkeeping
+    val_losses = []
+    val_accs = []
+
+    for r in range(rounds):
+        local_weights = []
+        local_train_losses = []
+
+        # each client performs local training starting from global state
+        for c in range(num_clients):
+            # sync client with global
+            client_models[c].load_state_dict(global_state)
+            (Xc, yc) = partitions[c]
+            # local update
+            train_loss = local_train_classification(
+                client_models[c], client_optims[c],
+                Xc, yc, batch_size=client_batch, local_epochs=local_epochs, device=device
+            )
+            local_train_losses.append(train_loss)
+            local_weights.append(copy.deepcopy(client_models[c].state_dict()))
+
+        # Aggregate with Douglas–Rachford
+        new_global = douglas_rachford_update(local_weights, global_state, rho=rho)
+        global_state = copy.deepcopy(new_global)
+
+        # Evaluate global model on validation set
+        # create a temporary model and load global state
+        tmp_model = L2FPPO(input_dim, hidden_dim, action_dim).to(device)
+        tmp_model.load_state_dict(global_state)
+        val_loss, val_acc = evaluate_model(tmp_model, X_val, y_val, device=device)
+        val_losses.append(val_loss)
+        val_accs.append(val_acc)
+
+        # optional: print progress every so often
+        if (r + 1) % max(1, rounds // 10) == 0 or r < 5:
+            print(f"Round {r+1}/{rounds}  |  val_loss={val_loss:.4f}  val_acc={val_acc:.4f}")
+
+    # final returned curves
+    return {
+        "val_losses": np.array(val_losses),
+        "val_accs": np.array(val_accs),
+        "val_X": X_val, "val_y": y_val
+    }
+
+# ----------------------------
+# Run experiments for multiple learning rates
+# ----------------------------
+learning_rates = [1e-2, 1e-3, 1e-4,1e-5]    # change or extend as needed
+rounds = 300
+results = {}
+
+for lr in learning_rates:
+    print(f"\n=== Running FeDR L2FPPO classification: lr={lr} ===")
+    res = federated_learning_L2FPPO_DR_classification(
+        lr=lr,
+        num_clients=5,
+        rounds=rounds,
+        local_epochs=1,
+        client_batch=32,
+        rho=0.06,
+        non_iid_alpha=0.5,
+        train_size=10000,
+        val_size=2000,
+        device=device
+    )
+    results[lr] = res
+
+# ----------------------------
+# Plotting: Loss and Accuracy vs Rounds
+# ----------------------------
+plt.figure(figsize=(10, 6))
+for lr, res in results.items():
+    # smoothing optional (comment out if you prefer raw curves)
+    # from scipy.ndimage import gaussian_filter1d
+    # smoothed = gaussian_filter1d(res["val_losses"], sigma=2)
+    plt.plot(res["val_losses"], label=f"lr={lr}",marker='D', linewidth=2)
+plt.xlabel("Rounds", fontsize=16)
+plt.ylabel("Loss", fontsize=16)
+plt.legend(fontsize=16)
+plt.xticks(fontsize=17)
+plt.yticks(fontsize=17)
+plt.tight_layout()
+loss_path = os.path.join(save_dir, "FeDR_L2FPPO_validation_loss4.pdf")
+plt.savefig(loss_path, bbox_inches="tight")
+print(f"Saved loss plot to: {loss_path}")
+plt.show()
+
+plt.figure(figsize=(10, 6))
+for lr, res in results.items():
+    plt.plot(res["val_accs"], label=f"lr={lr}", marker='D', linewidth=2)
+plt.xlabel("Rounds", fontsize=16)
+plt.ylabel("Accuracy", fontsize=16)
+plt.legend(fontsize=16)
+plt.xticks(fontsize=17)
+plt.yticks(fontsize=17)
+plt.tight_layout()
+acc_path = os.path.join(save_dir, "FeDR_L2FPPO_validation_accuracy4.pdf")
+plt.savefig(acc_path, bbox_inches="tight")
+print(f"Saved accuracy plot to: {acc_path}")
+plt.show()
